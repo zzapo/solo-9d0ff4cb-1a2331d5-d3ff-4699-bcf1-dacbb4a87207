@@ -15,19 +15,21 @@
  *   结果行:  RESULT<TAB>json
  *   错误行:  ERROR<TAB>json
  *
- * 每笔结果都用 dladdr() 从实际被调用的函数地址反查所属映射文件，
- * 再解析该 ELF 的 NT_GNU_BUILD_ID，因此即使读数为 0，
- * 库来源也是从实际调用确定的，而不是按通道名推断。
+ * 每笔结果都用 dladdr() 从实际被调用的函数地址反查所属 ELF 映像，
+ * 再读该**内存映像**的 NT_GNU_BUILD_ID（而不是按路径重读磁盘文件），
+ * 因此即使读数为 0、库文件随后被替换或撤下，库来源仍是本轮实际执行的库。
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -39,109 +41,167 @@ struct channel_ctx {
     void *handle;                  /* 隔离模式: 本路句柄；混跑: RTLD_DEFAULT 解析 */
     tare_fn_t tare;
     convert_fn_t convert;
-    char build_id[128];            /* 实际函数所属库的 Build ID（来自函数地址） */
+    char build_id[128];            /* 实际函数所属库的 Build ID（来自内存映像） */
 };
 
-/* 解析 ELF 文件的 GNU Build ID，成功返回 0，hex 写入 out（不含 0x 前缀） */
-static int read_build_id(const char *path, char *out, size_t outsz) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
+/* 由已映射进本进程的 ELF 映像读取 GNU Build ID。
+ * 关键：读的是内存中的映射映像，而不是按路径重新打开磁盘文件。插件库在装入后
+ * 可能被原子替换或撤下，磁盘路径已指向别的文件；只有内存映像才代表本轮实际
+ * 执行的代码与数据。ph/phnum 由 dl_iterate_phdr 报告（即映像里的程序头）。
+ * 成功返回 0，hex 写入 out。 */
+static int parse_build_id(const void *image_base, const ElfW(Phdr) *ph,
+                          size_t phnum, char *out, size_t outsz) {
+    const unsigned char *base = image_base;
+    if (!base || !ph || memcmp(base, ELFMAG, SELFMAG) != 0) return -1;
 
-    unsigned char ident[EI_NIDENT];
-    ssize_t n = read(fd, ident, EI_NIDENT);
-    if (n != EI_NIDENT || memcmp(ident, ELFMAG, SELFMAG) != 0) {
-        close(fd);
-        return -1;
-    }
-
-    int rc = -1;
-    if (ident[EI_CLASS] == ELFCLASS64) {
-        Elf64_Ehdr eh;
-        if (lseek(fd, 0, SEEK_SET) < 0 || read(fd, &eh, sizeof(eh)) != (ssize_t)sizeof(eh))
-            goto out;
-        size_t phsz = (size_t)eh.e_phentsize * eh.e_phnum;
-        Elf64_Phdr *ph = malloc(phsz);
-        if (!ph) goto out;
-        if (pread(fd, ph, phsz, eh.e_phoff) != (ssize_t)phsz) goto free_out;
-
-        for (int i = 0; i < eh.e_phnum; i++) {
-            if (ph[i].p_type != PT_NOTE) continue;
-            size_t sz = ph[i].p_filesz;
-            unsigned char *buf = malloc(sz);
-            if (!buf) continue;
-            if (pread(fd, buf, sz, ph[i].p_offset) != (ssize_t)sz) { free(buf); continue; }
-            size_t off = 0;
-            while (off + sizeof(Elf64_Nhdr) <= sz) {
-                Elf64_Nhdr nh;
-                memcpy(&nh, buf + off, sizeof(nh));
-                size_t name_end = off + sizeof(Elf64_Nhdr);
-                size_t desc_off = name_end + ((nh.n_namesz + 3) & ~(size_t)3);
-                size_t desc_end = desc_off + ((nh.n_descsz + 3) & ~(size_t)3);
-                if (desc_end > sz) break;
-                if (nh.n_type == NT_GNU_BUILD_ID && nh.n_namesz == 4 &&
-                    name_end + 4 <= sz && memcmp(buf + name_end, "GNU", 4) == 0) {
-                    size_t pos = 0;
-                    for (size_t k = 0; k < nh.n_descsz && pos + 2 < outsz; k++)
-                        pos += (size_t)snprintf(out + pos, outsz - pos, "%02x", buf[desc_off + k]);
-                    if (pos < outsz) out[pos] = '\0';
-                    rc = 0;
-                    free(buf);
-                    goto free_out;
-                }
-                off = desc_end;
+    for (size_t i = 0; i < phnum; i++) {
+        if (ph[i].p_type != PT_NOTE) continue;
+        /* 映像中所有 PT_LOAD 段都按装入基址整体平移，PT_NOTE 的 vaddr
+         * 就是它在映像里的地址；该段内容随所属 PT_LOAD 一起被映射。 */
+        const unsigned char *buf = base + ph[i].p_vaddr;
+        size_t sz = ph[i].p_filesz;
+        size_t off = 0;
+        while (off + sizeof(ElfW(Nhdr)) <= sz) {
+            ElfW(Nhdr) nh;
+            memcpy(&nh, buf + off, sizeof(nh));
+            size_t name_end = off + sizeof(nh);
+            size_t desc_off = name_end + ((nh.n_namesz + 3) & ~(size_t)3);
+            size_t desc_end = desc_off + ((nh.n_descsz + 3) & ~(size_t)3);
+            if (desc_end > sz) break;
+            if (nh.n_type == NT_GNU_BUILD_ID && nh.n_namesz == 4 &&
+                memcmp(buf + name_end, "GNU", 4) == 0) {
+                size_t pos = 0;
+                for (size_t k = 0; k < nh.n_descsz && pos + 2 < outsz; k++)
+                    pos += (size_t)snprintf(out + pos, outsz - pos, "%02x", buf[desc_off + k]);
+                if (pos < outsz) out[pos] = '\0';
+                return 0;
             }
-            free(buf);
+            off = desc_end;
         }
-free_out:
-        free(ph);
     }
-out:
-    close(fd);
-    return rc;
+    return -1;
 }
 
-/* 由实际函数地址反查其所属 ELF 的 Build ID */
+struct phdr_lookup {
+    const void *want_base;
+    const ElfW(Phdr) *ph;
+    size_t phnum;
+};
+
+static int find_phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct phdr_lookup *lookup = data;
+    if ((const void *)info->dlpi_addr != lookup->want_base) return 0;
+    lookup->ph = info->dlpi_phdr;
+    lookup->phnum = info->dlpi_phnum;
+    return 1; /* 已找到，停止遍历 */
+}
+
+/* 由实际函数地址反查其所属 ELF 映像的 Build ID */
 static int build_id_of_addr(void *fn_addr, char *out, size_t outsz) {
     Dl_info info;
-    if (dladdr(fn_addr, &info) == 0 || !info.dli_fname) return -1;
-    return read_build_id(info.dli_fname, out, outsz);
+    if (dladdr(fn_addr, &info) == 0 || !info.dli_fbase) return -1;
+    struct phdr_lookup lookup = {info.dli_fbase, NULL, 0};
+    dl_iterate_phdr(find_phdr_cb, &lookup);
+    return parse_build_id(info.dli_fbase, lookup.ph, lookup.phnum, out, outsz);
 }
 
-/* 从 /proc/self/maps 取本进程实际映射过的文件路径（去重，保序） */
-static int mapped_files(char ***paths, size_t *count) {
+static int fd_identity(int fd, dev_t *dev, ino_t *ino) {
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) return -1;
+    *dev = st.st_dev;
+    *ino = st.st_ino;
+    return 0;
+}
+
+/* 取文件路径当前的 (dev, ino)；仅用于从已加载对象名反查身份 */
+static int path_identity(const char *path, dev_t *dev, ino_t *ino) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    *dev = st.st_dev;
+    *ino = st.st_ino;
+    return 0;
+}
+
+/* 已装入本进程的所有 ELF 对象（名字、身份、内存映像里的 Build ID） */
+struct loaded_obj {
+    char path[1024];
+    const void *base;
+    dev_t dev;
+    ino_t ino;
+    int has_id;
+    char build_id[128];
+};
+
+struct obj_list {
+    struct loaded_obj items[32];
+    size_t n;
+};
+
+static int collect_obj_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct obj_list *list = data;
+    if (!info->dlpi_name || !info->dlpi_name[0]) return 0; /* 主程序 */
+    if (list->n >= sizeof(list->items) / sizeof(list->items[0])) return 0;
+    struct loaded_obj *o = &list->items[list->n];
+    snprintf(o->path, sizeof(o->path), "%s", info->dlpi_name);
+    o->base = (const void *)info->dlpi_addr;
+    /* 名字是 /proc/self/fd/N（按 fd 装入）时 stat 路径即可，fd 仍打开着 */
+    if (path_identity(o->path, &o->dev, &o->ino) != 0) {
+        o->dev = 0;
+        o->ino = 0;
+    }
+    o->has_id = parse_build_id((const void *)info->dlpi_addr, info->dlpi_phdr,
+                               info->dlpi_phnum, o->build_id,
+                               sizeof(o->build_id)) == 0;
+    list->n++;
+    return 0;
+}
+
+/* 按已装入对象名查找（dlopen("/proc/self/fd/N") 后 dlpi_name 即该路径） */
+static const struct loaded_obj *find_loaded_name(const struct obj_list *list,
+                                                 const char *name) {
+    for (size_t i = 0; i < list->n; i++)
+        if (strcmp(list->items[i].path, name) == 0)
+            return &list->items[i];
+    return NULL;
+}
+
+/* 按 inode 查找已装入对象（同一文件的硬链接在进程里只会映射一份） */
+static const struct loaded_obj *find_loaded(const struct obj_list *list,
+                                            dev_t dev, ino_t ino) {
+    if (ino == 0) return NULL;
+    for (size_t i = 0; i < list->n; i++)
+        if (list->items[i].ino == ino && list->items[i].dev == dev)
+            return &list->items[i];
+    return NULL;
+}
+
+/* 清单项是否真的映射进本进程：/proc/self/maps 里存在该 inode 的映射区间。
+ * 只认 inode，不认路径字符串——硬链接的第二个库名不会出现在 maps 里，
+ * 但同一文件确实已被映射。 */
+static int inode_is_mapped(dev_t want_dev, ino_t want_ino) {
+    if (want_ino == 0) return 0;
     FILE *f = fopen("/proc/self/maps", "r");
-    if (!f) return -1;
+    if (!f) return 0;
+    const unsigned int want_maj = major(want_dev), want_min = minor(want_dev);
     char line[2048];
-    size_t cap = 8, n = 0;
-    char **arr = calloc(cap, sizeof(char *));
-    if (!arr) { fclose(f); return -1; }
+    int found = 0;
     while (fgets(line, sizeof(line), f)) {
-        char *slash = strchr(line, '/');
-        if (!slash) continue;
-        char *sp = strchr(slash, '\n');
-        if (sp) *sp = '\0';
-        int seen = 0;
-        for (size_t i = 0; i < n; i++)
-            if (strcmp(arr[i], slash) == 0) { seen = 1; break; }
-        if (seen) continue;
-        if (n == cap) {
-            cap *= 2;
-            char **tmp = realloc(arr, cap * sizeof(char *));
-            if (!tmp) break;
-            arr = tmp;
+        unsigned long start, end, offset, ino_num;
+        unsigned int maj, min;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s %lx %x:%x %lu",
+                   &start, &end, perms, &offset, &maj, &min, &ino_num) != 7)
+            continue;
+        if (ino_num == (unsigned long)want_ino
+            && maj == want_maj && min == want_min) {
+            found = 1;
+            break;
         }
-        arr[n++] = strdup(slash);
     }
     fclose(f);
-    *paths = arr;
-    *count = n;
-    return 0;
-}
-
-static int file_is_mapped(const char *path, char **paths, size_t n) {
-    for (size_t i = 0; i < n; i++)
-        if (strcmp(paths[i], path) == 0) return 1;
-    return 0;
+    return found;
 }
 
 /* JSON 字符串转义（库路径是受控输入，这里做基本转义） */
@@ -219,15 +279,33 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    /* 装入插件 */
+    /* 装入插件。先把库文件打开，按 fd 装入（dlopen /proc/self/fd/N）：
+     * 装入的是“打开那一刻”的文件映像，之后的原子替换或撤下都不会改变本进程
+     * 实际执行的代码与零点；Build ID、清单核对也都以这个映像为准。
+     * （普通路径的 dlopen 在装入后撤下文件时，若需重开映射也可能落空。） */
     void *handles[2] = {0};
+    int lib_fds[2] = {-1, -1};
     if (strcmp(mode, "mixed") == 0) {
         for (size_t i = 0; i < n_libs; i++) {
-            handles[i] = dlopen(lib_paths[i], RTLD_NOW | RTLD_GLOBAL);
+            lib_fds[i] = open(lib_paths[i], O_RDONLY | O_CLOEXEC);
+            if (lib_fds[i] < 0) {
+                emit_error("dlopen", strerror(errno));
+                return 1;
+            }
+            char fd_path[64];
+            snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", lib_fds[i]);
+            handles[i] = dlopen(fd_path, RTLD_NOW | RTLD_GLOBAL);
             if (!handles[i]) { emit_error("dlopen", dlerror()); return 1; }
         }
     } else {
-        handles[0] = dlopen(lib_paths[0], RTLD_NOW | RTLD_LOCAL);
+        lib_fds[0] = open(lib_paths[0], O_RDONLY | O_CLOEXEC);
+        if (lib_fds[0] < 0) {
+            emit_error("dlopen", strerror(errno));
+            return 1;
+        }
+        char fd_path[64];
+        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", lib_fds[0]);
+        handles[0] = dlopen(fd_path, RTLD_NOW | RTLD_LOCAL);
         if (!handles[0]) { emit_error("dlopen", dlerror()); return 1; }
     }
 
@@ -259,28 +337,52 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* 就绪行：列出实际装入且已映射进进程的插件库 + 每路解析到的函数来源 */
-    char **mapped = NULL;
-    size_t nmapped = 0;
-    mapped_files(&mapped, &nmapped);
+    /* 登记清单：按每个 PID 实际装入的插件逐项列出。
+     * 以装入 fd 的 inode 身份核对是否真的映射进本进程；两个库名若是同一文件的
+     * 硬链接（同一 inode），本进程只映射了一份，只列先装的一项；若是内容相同的
+     * 独立副本（不同 inode），则各自映射、各列一项且都标为已映射。 */
+    struct obj_list loaded;
+    loaded.n = 0;
+    dl_iterate_phdr(collect_obj_cb, &loaded);
 
     char ready[4096];
     size_t pos = 0;
     pos += (size_t)snprintf(ready + pos, sizeof(ready) - pos,
                             "{\"pid\":%ld,\"mode\":\"%s\",\"loaded_libraries\":[",
                             (long)getpid(), mode);
-    size_t n_load = (strcmp(mode, "mixed") == 0) ? n_libs : 1;
-    for (size_t i = 0; i < n_load; i++) {
-        const char *lp = lib_paths[i];
+    size_t emitted = 0;
+    for (size_t i = 0; i < n_libs; i++) {
+        const char *path = lib_paths[i];
+        const char *chan = (strcmp(mode, "mixed") == 0) ? chan_names[i] : isolated_chan;
+        dev_t dev;
+        ino_t ino;
+        int have_id = fd_identity(lib_fds[i], &dev, &ino) == 0;
+        /* 本路装入对象即 dl_iterate_phdr 中名字为 /proc/self/fd/<fd> 的映像 */
+        char fd_name[64];
+        snprintf(fd_name, sizeof(fd_name), "/proc/self/fd/%d", lib_fds[i]);
+        const struct loaded_obj *obj = find_loaded_name(&loaded, fd_name);
+        if (!obj && have_id) obj = find_loaded(&loaded, dev, ino);
+        int mapped = have_id && inode_is_mapped(dev, ino);
+        int duplicate = 0;
+        for (size_t j = 0; j < i; j++) {
+            dev_t pdev;
+            ino_t pino;
+            if (have_id && fd_identity(lib_fds[j], &pdev, &pino) == 0
+                && pdev == dev && pino == ino) {
+                duplicate = 1;   /* 与前一项是同一文件（硬链接），不重复列项 */
+                break;
+            }
+        }
+        if (duplicate) continue;
+        /* Build ID 取自内存映像（映射到的那个文件），而不是重新读磁盘路径 */
         char bid[128] = {0};
-        read_build_id(lp, bid, sizeof(bid));
+        if (obj && obj->has_id) snprintf(bid, sizeof(bid), "%s", obj->build_id);
         char esc[1100];
-        json_escape(lp, esc, sizeof(esc));
+        json_escape(path, esc, sizeof(esc));
         pos += (size_t)snprintf(ready + pos, sizeof(ready) - pos,
             "%s{\"channel\":\"%s\",\"path\":\"%s\",\"build_id\":\"%s\",\"mapped\":%s}",
-            i ? "," : "",
-            strcmp(mode, "mixed") == 0 ? chan_names[i] : isolated_chan,
-            esc, bid, file_is_mapped(lp, mapped, nmapped) ? "true" : "false");
+            emitted++ ? "," : "", chan, esc, bid,
+            mapped ? "true" : "false");
     }
     pos += (size_t)snprintf(ready + pos, sizeof(ready) - pos, "],\"resolved_symbols\":[");
     for (size_t c = 0; c < n_chan; c++) {
@@ -291,8 +393,6 @@ int main(int argc, char **argv) {
     pos += (size_t)snprintf(ready + pos, sizeof(ready) - pos, "]}");
     printf("READY\t%s\n", ready);
     fflush(stdout);
-    for (size_t i = 0; i < nmapped; i++) free(mapped[i]);
-    free(mapped);
 
     /* 操作循环 */
     char line[256];

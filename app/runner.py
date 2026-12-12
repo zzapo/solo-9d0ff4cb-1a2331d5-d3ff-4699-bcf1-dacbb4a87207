@@ -178,12 +178,13 @@ def execute_run(payload: dict, worker_bin: Path, lib_dir: Path) -> dict:
                 workers[ch] = _start_worker(worker_bin, argv, ch)
 
         # 汇总实际装入的库（来自 worker 的 READY 自报，含 /proc/self/maps 核对）
-        seen: set[str] = set()
+        # 按本次装载顺序逐进程列出；同一 PID 内同一文件（硬链接）只列先装的一项。
+        seen: set[tuple[int, str]] = set()
         loaded_libraries: list[dict] = []
         for wp in (workers.values() if mode == "mixed"
-                   else [workers[c] for c in VALID_CHANNELS]):
+                   else [workers[c] for c in load_order]):
             for entry in wp.ready.get("loaded_libraries", []):
-                key = f"{wp.ready['pid']}:{entry['path']}"
+                key = (wp.ready["pid"], entry["path"])
                 if key in seen:
                     continue
                 seen.add(key)

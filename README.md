@@ -29,10 +29,19 @@
 - 每笔操作都返回**执行进程号 `pid`** 与**实际执行函数所属库的
   `function_build_id`**；换算操作还返回读数 `reading`。
   Build ID 由 worker 用 `dladdr()` 从**实际被调用的函数地址**反查所属
-  ELF 再解析 `NT_GNU_BUILD_ID` 得到——即使读数为 0，库来源也是实测的，
-  而不是按通道名推断；
-- 试跑报告的 `loaded_libraries` 列出每个进程**实际装入并已映射**
-  （经 `/proc/self/maps` 核对）的库。
+  ELF **内存映像**，再解析该映像的 `NT_GNU_BUILD_ID` 得到——即使读数为 0，
+  库来源也是实测的，而不是按通道名推断；
+- **库归属以装入时刻为准**：worker 先 `open()` 库文件再按 fd 装入，之后磁盘上
+  的原子替换、撤下都不改变本轮的代码与零点，逐笔 `function_build_id` 与报告
+  清单始终指向本轮实际装入的那个 Build ID。例如先装 A 混跑、以原码 4 给 A 去皮，
+  再用 B 的独立副本原子替换磁盘上的 A：旧轮继续读原码 10 仍是 12、归属 A；
+  撤下 A 文件后旧轮读原码 4 仍得 0、仍归属 A；替换后另开新一轮（不必等旧轮结束）
+  读原码 10 得 30、归属 B；
+- 试跑报告的 `loaded_libraries` 按**每个 PID 实际装入的插件**逐项列出，
+  是否已映射经 `/proc/self/maps` 按文件身份（inode）核对：
+  - 两个库名是同一文件的**硬链接**时，进程只映射一份，混跑只列先装的一项，
+    隔离时两个 PID 各列一项；
+  - 两个文件是内容相同的**独立副本**时（不同 inode），混跑列两项且都标为已映射。
 
 标准操作序列（两路按 A、B 顺序先读原码 10，用原码 4 给 A 去皮，再各读原码 10）：
 
@@ -58,7 +67,7 @@
 ├── lib/                    构建产物：两套 .so
 ├── bin/                    构建产物：probe_worker（Linux ELF）
 ├── examples/               混跑/隔离请求样例
-├── tests/test_trial.py     16 项端到端测试
+├── tests/test_trial.py     21 项端到端测试
 ├── Makefile
 ├── Dockerfile
 └── docker-compose.yml
@@ -69,7 +78,7 @@
 ```bash
 make                          # 构建 lib/*.so 与 bin/probe_worker（Linux ELF）
 python3 -m app.server         # 启动服务，监听 0.0.0.0:8080
-python3 -m unittest tests.test_trial -v   # 运行测试（16 项）
+python3 -m unittest tests.test_trial -v   # 运行测试（21 项）
 bash scripts/demo.sh          # 端到端演示（服务启动后另开终端执行）
 ```
 
@@ -150,6 +159,9 @@ printf 'OP\tB\tconvert\t10\n' \
 
 - worker 与服务之间用 stdin/stdout 上的 TSV 行协议（`READY`/`RESULT`/`ERROR`），
   无第三方依赖；HTTP API 本身完全使用 JSON；
+- 混跑模式下每个 `--lib` 都先 `open()`、再 `dlopen("/proc/self/fd/N")`
+  以 `RTLD_GLOBAL` 装入，装载顺序与符号介入规则不变，但本轮被钉在打开时的
+  文件映像上，磁盘替换/撤下不会让旧轮“改换门庭”；
 - 隔离模式下服务按操作顺序把请求交错分发到两个长驻 worker 进程，
   每路库只 `dlopen` 在自己的进程里，符号经本路句柄解析；
 - 固定 Build ID 通过链接参数 `-Wl,--build-id=0x…` 写入，

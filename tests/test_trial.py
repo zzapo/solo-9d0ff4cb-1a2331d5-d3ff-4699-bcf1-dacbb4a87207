@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import shutil
+import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
@@ -170,6 +173,156 @@ class FreshStateTest(unittest.TestCase):
         self.assertNotEqual(
             {op["pid"] for op in first["operations"]},
             {op["pid"] for op in second["operations"]})  # 全新进程
+
+
+class _TempLibDir:
+    """在临时目录准备一套插件库，供“替换 / 撤下 / 硬链接”场景使用。"""
+
+    def __enter__(self) -> Path:
+        self._dir = tempfile.TemporaryDirectory(prefix="probe-libs-")
+        path = Path(self._dir.name)
+        shutil.copyfile(LIB_DIR / "libprobe_a.so", path / "libprobe_a.so")
+        shutil.copyfile(LIB_DIR / "libprobe_b.so", path / "libprobe_b.so")
+        return path
+
+    def __exit__(self, *exc) -> None:
+        self._dir.cleanup()
+
+
+class LibraryLifecycleTest(unittest.TestCase):
+    """库一经装入，本轮报告的库归属就锁定在实际装入的 Build ID 上。
+
+    这里按真实时序驱动 worker 进程：先装入并混跑，再在磁盘上原子替换 / 撤下
+    库文件，然后继续使用**同一个**进程（旧轮）操作，验证归属不被磁盘变化带跑。
+    """
+
+    def _start(self, lib_dir: Path, *args: str):
+        import subprocess
+        proc = subprocess.Popen(
+            [str(WORKER_BIN), *args],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1)
+        kind, _, payload = proc.stdout.readline().rstrip("\n").partition("\t")
+        self.assertEqual(kind, "READY", payload)
+        return proc, json.loads(payload)
+
+    @staticmethod
+    def _op(proc, channel: str, operation: str, raw_code: int) -> dict:
+        proc.stdin.write(f"OP\t{channel}\t{operation}\t{raw_code}\n")
+        proc.stdin.flush()
+        kind, _, payload = proc.stdout.readline().rstrip("\n").partition("\t")
+        assert kind == "RESULT", payload
+        return json.loads(payload)
+
+    @staticmethod
+    def _finish(proc) -> None:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+        for stream in (proc.stdout, proc.stderr):
+            if stream:
+                stream.close()
+
+    def test_old_run_keeps_attribution_after_atomic_replace_and_withdraw(self):
+        with _TempLibDir() as lib_dir:
+            a = lib_dir / "libprobe_a.so"
+            b = lib_dir / "libprobe_b.so"
+            proc, ready = self._start(
+                lib_dir, "mixed", "--lib", f"A:{a}", "--lib", f"B:{b}")
+            try:
+                # 本轮装载清单与逐笔归属：A 先装并介入，全部 A
+                self.assertEqual(
+                    [(x["channel"], x["build_id"], x["mapped"])
+                     for x in ready["loaded_libraries"]],
+                    [("A", BUILD_A, True), ("B", BUILD_B, True)])
+
+                self._op(proc, "A", "tare", 4)
+                # 原子替换：磁盘上的 A 变成 B 的独立副本
+                new = lib_dir / "libprobe_a.so.new"
+                shutil.copyfile(b, new)
+                os.replace(new, a)
+                after = self._op(proc, "A", "convert", 10)
+                # 旧进程仍用原 A 映像（零点 4、倍率 2）：(10-4)*2=12
+                self.assertEqual(after["reading"], 12)
+                self.assertEqual(after["function_build_id"], BUILD_A)
+
+                # 撤下 A 文件后，旧轮仍能读：读原码 4 得 0，归属仍是 A
+                a.unlink()
+                zero = self._op(proc, "A", "convert", 4)
+                self.assertEqual(zero["reading"], 0)
+                self.assertEqual(zero["function_build_id"], BUILD_A)
+            finally:
+                self._finish(proc)
+
+    def test_new_run_after_replace_reports_new_library(self):
+        with _TempLibDir() as lib_dir:
+            a = lib_dir / "libprobe_a.so"
+            b = lib_dir / "libprobe_b.so"
+            old, _ = self._start(lib_dir, "mixed", "--lib", f"A:{a}", "--lib", f"B:{b}")
+            new = lib_dir / "libprobe_a.so.new"
+            shutil.copyfile(b, new)
+            os.replace(new, a)
+            # 替换后、撤下前另开一轮（旧轮尚未结束）
+            fresh, ready = self._start(lib_dir, "mixed", "--lib", f"A:{a}", "--lib", f"B:{b}")
+            try:
+                self.assertEqual(
+                    [(x["channel"], x["build_id"]) for x in ready["loaded_libraries"]],
+                    [("A", BUILD_B), ("B", BUILD_B)])
+                first = self._op(fresh, "A", "convert", 10)
+                self.assertEqual(first["reading"], 30)  # B 倍率 3
+                self.assertEqual(first["function_build_id"], BUILD_B)
+                old_a = self._op(old, "A", "convert", 10)
+                self.assertEqual(old_a["reading"], 20)  # 旧轮仍是 A
+                self.assertEqual(old_a["function_build_id"], BUILD_A)
+            finally:
+                for proc in (fresh, old):
+                    self._finish(proc)
+
+
+class ManifestIdentityTest(unittest.TestCase):
+    """装载清单按每个 PID 实际装入的插件列项。"""
+
+    def test_hardlinked_names_list_only_first_in_mixed(self):
+        with _TempLibDir() as lib_dir:
+            a = lib_dir / "libprobe_a.so"
+            b = lib_dir / "libprobe_b.so"
+            b.unlink()
+            os.link(a, b)  # 两个库名指向同一文件
+            report = execute_run(
+                {"mode": "mixed", "load_order": ["A", "B"], "operations": STANDARD_OPS},
+                WORKER_BIN, lib_dir)
+            self.assertEqual(len(report["loaded_libraries"]), 1)
+            entry = report["loaded_libraries"][0]
+            self.assertEqual(entry["channel"], "A")   # 只列先装的一项
+            self.assertTrue(entry["mapped"])
+
+    def test_hardlinked_names_list_one_per_pid_in_isolated(self):
+        with _TempLibDir() as lib_dir:
+            a = lib_dir / "libprobe_a.so"
+            b = lib_dir / "libprobe_b.so"
+            b.unlink()
+            os.link(a, b)
+            report = execute_run(
+                {"mode": "isolated", "load_order": ["A", "B"], "operations": STANDARD_OPS},
+                WORKER_BIN, lib_dir)
+            by_pid: dict[int, list[dict]] = {}
+            for lib in report["loaded_libraries"]:
+                by_pid.setdefault(lib["pid"], []).append(lib)
+            self.assertEqual(len(by_pid), 2)
+            self.assertEqual(sorted(e[0]["channel"] for e in by_pid.values()), ["A", "B"])
+
+    def test_identical_independent_copies_list_both_mapped_in_mixed(self):
+        with _TempLibDir() as lib_dir:
+            a = lib_dir / "libprobe_a.so"
+            b = lib_dir / "libprobe_b.so"
+            shutil.copyfile(b, a)  # A 是 B 的内容相同的独立副本（不同 inode）
+            report = execute_run(
+                {"mode": "mixed", "load_order": ["A", "B"], "operations": STANDARD_OPS},
+                WORKER_BIN, lib_dir)
+            libs = report["loaded_libraries"]
+            self.assertEqual(len(libs), 2)
+            self.assertEqual([x["channel"] for x in libs], ["A", "B"])
+            self.assertTrue(all(x["mapped"] for x in libs))
+            self.assertEqual({x["build_id"] for x in libs}, {BUILD_B})
 
 
 class ValidationTest(unittest.TestCase):
