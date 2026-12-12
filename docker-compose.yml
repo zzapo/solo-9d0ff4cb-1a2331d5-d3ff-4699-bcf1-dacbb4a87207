@@ -1,0 +1,11 @@
+services:
+  probe-trial:
+    build: .
+    image: probe-trial:latest
+    container_name: probe-trial
+    ports:
+      - "8080:8080"
+    environment:
+      PROBE_HOST: "0.0.0.0"
+      PROBE_PORT: "8080"
+    restart: unless-stopped

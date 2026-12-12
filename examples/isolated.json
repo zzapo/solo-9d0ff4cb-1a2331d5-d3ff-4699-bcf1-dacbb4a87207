@@ -1,0 +1,11 @@
+{
+  "mode": "isolated",
+  "load_order": ["A", "B"],
+  "operations": [
+    {"channel": "A", "operation": "convert", "raw_code": 10},
+    {"channel": "B", "operation": "convert", "raw_code": 10},
+    {"channel": "A", "operation": "tare", "raw_code": 4},
+    {"channel": "A", "operation": "convert", "raw_code": 10},
+    {"channel": "B", "operation": "convert", "raw_code": 10}
+  ]
+}

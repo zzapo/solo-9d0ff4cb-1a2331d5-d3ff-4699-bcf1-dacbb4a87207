@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.log
+# 注意：lib/ 与 bin/ 下的 Linux ELF 样例随仓库交付，不忽略；
+# Dockerfile 构建时会执行 make clean && make 重新生成。
